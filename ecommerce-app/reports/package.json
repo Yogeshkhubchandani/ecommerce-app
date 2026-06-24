@@ -1,0 +1,11 @@
+{
+  "name": "incident-report",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "generate-pdf": "node gen-pdf.js"
+  },
+  "dependencies": {
+    "puppeteer": "^25.1.0"
+  }
+}

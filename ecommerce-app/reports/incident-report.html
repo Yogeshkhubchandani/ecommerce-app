@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Production Incident Report — ecommerce-app</title>
+  <style>
+    body { font-family: Arial, sans-serif; line-height:1.5; margin: 40px; color: #222 }
+    h1,h2,h3 { color:#0b3b6f }
+    pre { background:#f4f4f4; padding:12px; overflow:auto }
+    .meta { font-size:0.95rem; color:#444 }
+    .section { margin-top:24px }
+    table { border-collapse: collapse; width:100% }
+    table td, table th { border:1px solid #ddd; padding:8px }
+    .severity { font-weight:700 }
+    .code-ref { color:#005a9c }
+  </style>
+</head>
+<body>
+  <h1>Production-Grade Incident Report</h1>
+  <p class="meta">Service: ecommerce-app · Prepared by: SRE team · Date: 2026-06-13</p>
+
+  <h2>Executive Summary</h2>
+  <p>
+    During a recent review of the ecommerce-app codebase a set of security and reliability issues were identified that collectively expose customer PII, allow unauthenticated access to orders, enable cross-origin abuse, and create data integrity and availability risks for order processing. This report consolidates findings, impact analysis, root cause, immediate mitigations applied (recommended), and remediation roadmap.
+  </p>
+
+  <div class="section">
+    <h2>Incident Summaries (Consolidated)</h2>
+    <table>
+      <thead>
+        <tr><th>Incident</th><th>Severity</th><th>Short description</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Public Orders Endpoint (PII Exposure)</td>
+          <td class="severity">High</td>
+          <td>Unauthenticated `/api/orders` exposes customer names, emails, addresses, totals, and order references.</td>
+        </tr>
+        <tr>
+          <td>CORS Misconfiguration</td>
+          <td class="severity">High</td>
+          <td>Global `allowedOrigins("*")` and `allowedHeaders("*")` allow any origin to invoke state-changing endpoints.</td>
+        </tr>
+        <tr>
+          <td>In-memory Order Store & Non-atomic ID</td>
+          <td class="severity">Medium-High</td>
+          <td>Orders stored in-process with plain `int` counter; risk of duplicate IDs and data loss on restart.</td>
+        </tr>
+        <tr>
+          <td>Inventory Leakage</td>
+          <td class="severity">Medium</td>
+          <td>Exact `stock` numbers returned and shown to public UI; reveals operational data.</td>
+        </tr>
+        <tr>
+          <td>Insufficient Server-side Input Validation</td>
+          <td class="severity">Medium</td>
+          <td>API trusts client payloads for item quantities and customer fields; limited validation only.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>Detailed Findings</h2>
+
+    <h3>1) Public Orders Endpoint — PII Exposure</h3>
+    <p>Files / evidence:</p>
+    <ul>
+      <li><a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/controller/OrderController.java">OrderController.java</a></li>
+      <li><a class="code-ref" href="../frontend/src/pages/Orders.js">Orders.js</a></li>
+    </ul>
+    <p>Behavior: The backend `OrderController` exposes a GET `/api/orders` that returns the entire in-memory orders list. The frontend calls this endpoint directly and renders `order.customer` fields. There is no authentication, authorization, or filtering by owner.</p>
+    <p>Impact: Any actor — internal or external — who can reach the API can retrieve all orders including customer PII (name, email, address), totals and order references. This is a direct privacy violation and may breach regulatory obligations.</p>
+
+    <h3>2) CORS Misconfiguration</h3>
+    <p>Files / evidence: <a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/config/CorsConfig.java">CorsConfig.java</a></p>
+    <p>Behavior: CORS is configured to permit all origins and headers for `/api/**`. Combined with unauthenticated endpoints, a malicious web page could issue cross-origin requests to API endpoints, potentially triggering state changes or scraping sensitive data.</p>
+
+    <h3>3) In-memory Order Storage and Non-atomic Order IDs</h3>
+    <p>Files / evidence: <a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/service/OrderService.java">OrderService.java</a></p>
+    <p>Behavior: Orders are appended to an in-memory `List<Order> orders` and `int orderIdCounter` is incremented per order without synchronization. The service is stateful and ephemeral: restarts clear all historical orders.</p>
+    <p>Impact: Under concurrent load there is risk of duplicate IDs or lost updates. Additionally, orders are lost if the process restarts, creating major availability and business continuity issues.</p>
+
+    <h3>4) Inventory Exposure</h3>
+    <p>Files / evidence: <a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/data/ProductCatalog.java">ProductCatalog.java</a>, <a class="code-ref" href="../frontend/src/pages/ProductDetail.js">ProductDetail.js</a></p>
+    <p>Behavior: Product model includes `stock` and the UI displays exact counts ("In stock — X available").</p>
+    <p>Impact: Exposing exact inventory allows competitors or attackers to infer demand, stockouts, or to game promotional strategies. It also enables inventory scraping at scale.</p>
+
+    <h3>5) Insufficient Server-side Validation</h3>
+    <p>Files / evidence: <a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/dto/CreateOrderRequest.java">CreateOrderRequest.java</a>, <a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/service/OrderService.java">OrderService.java</a></p>
+    <p>Behavior: The server performs minimal validation — checks that items exist and quantity does not exceed stock. No validation for negative quantities, maximum allowed quantity, or well-formed customer fields. No JSR-380 annotations or `@Valid` enforcement are present.</p>
+    <p>Impact: Malicious clients could submit malformed payloads, negative or enormous quantities to attempt to manipulate totals, overflow errors, or drive unexpected behavior in downstream systems.</p>
+  </div>
+
+  <div class="section">
+    <h2>Root Cause Analysis</h2>
+    <ol>
+      <li>Lack of authentication/authorization design: Order and order-history endpoints were implemented before access control and assumed a private API surface.</li>
+      <li>Security-by-default not followed: CORS set to permissive defaults and sensitive fields returned directly by model objects.</li>
+      <li>Ephemeral development data patterns promoted into runtime: in-memory lists used as persistence coupled with naive ID generation.</li>
+      <li>Insufficient input validation discipline: DTOs lack server-side validation annotations and controllers accept raw payloads.</li>
+    </ol>
+  </div>
+
+  <div class="section">
+    <h2>Impact Assessment</h2>
+    <p>Highest impact is exposure of customer PII and ability for unauthenticated actors to retrieve order history. Secondary impacts include potential fraud (unauthorized ordering or scraping), operational disruption due to in-memory data loss, and business intelligence leakage via inventory counts.</p>
+  </div>
+
+  <div class="section">
+    <h2>Immediate Mitigations (Actionable, low-risk)</h2>
+    <ol>
+      <li>Return minimal or empty payload from `/api/orders` (or restrict to authenticated requests) until auth is in place.</li>
+      <li>Restrict CORS origins to the known frontend domain(s) via configuration, not wildcard. Temporarily disallow POST from unknown origins.</li>
+      <li>Replace `int orderIdCounter` with `AtomicInteger` and add synchronization around writes as a temporary stop-gap to avoid duplicates under concurrency.</li>
+      <li>Mask or remove exact `stock` values in API responses; show coarse availability statuses instead.</li>
+      <li>Add simple server-side validation rejecting negative or zero quantities and validating email format before processing orders.</li>
+    </ol>
+  </div>
+
+  <div class="section">
+    <h2>Recommended Remediation Roadmap (Priority & Timeline)</h2>
+    <ol>
+      <li><strong>Priority 1 (0-3 days)</strong>: Lock down `/api/orders` and tighten CORS. Apply short-term fixes: AtomicInteger + validation. Owner: Backend/SRE.</li>
+      <li><strong>Priority 2 (1-2 weeks)</strong>: Integrate Spring Security to enforce authentication and authorization; ensure per-user order queries. Add CSRF protection and rate limiting at the API gateway. Owner: Backend/Security.</li>
+      <li><strong>Priority 3 (2-6 weeks)</strong>: Migrate persistent order storage to relational DB (with transactions), issue-sequence generation, and retention/backup. Add observability (metrics and tracing) for order-create events. Owner: Platform/Backend.</li>
+      <li><strong>Priority 4 (ongoing)</strong>: Harden input validation using JSR-380 (`@Valid`, `@NotNull`, `@Min`, `@Email`), add fuzz tests, and automated security scans. Owner: Backend/QA.</li>
+    </ol>
+  </div>
+
+  <div class="section">
+    <h2>Detection, Monitoring, and KPIs</h2>
+    <ul>
+      <li>Set up alert for large volume of `GET /api/orders` responses or spikes in order retrievals.</li>
+      <li>Monitor error rates and order-create latency; alert on duplication or order-id anomalies.</li>
+      <li>Add a metric for number of orders stored in memory vs persisted store to detect drift (during migration).</li>
+    </ul>
+  </div>
+
+  <div class="section">
+    <h2>Communication Plan</h2>
+    <p>For PII incidents: if any evidence of external data exfiltration exists, escalate to legal & privacy, prepare customer notification per policy. For internal remediation, notify product and security teams, and schedule an all-hands post-mortem once fixes are deployed.</p>
+  </div>
+
+  <div class="section">
+    <h2>Appendix — Code Evidence References</h2>
+    <ul>
+      <li><a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/controller/OrderController.java">OrderController.java</a></li>
+      <li><a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/config/CorsConfig.java">CorsConfig.java</a></li>
+      <li><a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/service/OrderService.java">OrderService.java</a></li>
+      <li><a class="code-ref" href="../backend/src/main/java/com/example/ecommerce/data/ProductCatalog.java">ProductCatalog.java</a></li>
+      <li><a class="code-ref" href="../frontend/src/pages/Orders.js">Orders.js</a></li>
+      <li><a class="code-ref" href="../frontend/src/pages/ProductDetail.js">ProductDetail.js</a></li>
+    </ul>
+
+    <p style="margin-top:28px;">Prepared by SRE — end of report.</p>
+  </div>
+</body>
+</html>
